@@ -27,6 +27,10 @@ class LogcatController(
 ) {
     private var logcatJob: Job? = null
     private var pidUpdateJob: Job? = null
+    private var flushJob: Job? = null
+
+    // 保存当前控制器拉起的所有活跃 adb 进程，停止时直接终止以立刻打断阻塞读取
+    private val activeProcesses = ConcurrentHashMap.newKeySet<Process>()
     
     // 待过滤的目标包名，变更时自动触发比对逻辑
     var filterPackage: String = ""
@@ -46,12 +50,29 @@ class LogcatController(
     // 合并缓冲后，向 Compose GUI 进行批量派发的回调
     var onLogsBuffered: ((List<LogEntry>) -> Unit)? = null
 
+    @Volatile
     var isRunning = false
         private set
 
-    init {
-        // 启动一个常驻防抖协程，批量分发日志数据以规避高频重绘卡顿
-        coroutineScope.launch(Dispatchers.Default) {
+    private fun trackProcess(process: Process) {
+        activeProcesses.add(process)
+        ProcessManager.registerManagedProcess(process)
+    }
+
+    private fun untrackProcess(process: Process) {
+        activeProcesses.remove(process)
+        ProcessManager.unregisterManagedProcess(process)
+    }
+
+    /**
+     * 开启日志监听、防抖批量刷新与 PID 扫描
+     */
+    fun start() {
+        if (isRunning) return
+        isRunning = true
+
+        // 0. 启动随控制器生命周期管理的防抖协程，批量分发日志数据以规避高频重绘卡顿
+        flushJob = coroutineScope.launch(Dispatchers.Default) {
             val batch = mutableListOf<LogEntry>()
             var lastFlushTime = System.currentTimeMillis()
 
@@ -78,16 +99,8 @@ class LogcatController(
                 delay(15)
             }
         }
-    }
 
-    /**
-     * 开启日志监听与 PID 扫描
-     */
-    fun start() {
-        if (isRunning) return
-        isRunning = true
-
-        // 1. 开启全局进程定时扫描扫描器 (每 2.0 秒刷新一次 PID 字典)
+        // 1. 开启全局进程定时扫描器 (每 2.0 秒刷新一次 PID 字典)
         pidUpdateJob = coroutineScope.launch(Dispatchers.IO) {
             while (isActive) {
                 scanActiveProcesses()
@@ -105,8 +118,15 @@ class LogcatController(
             try {
                 // 启动时同步获取一次进程列表，防止开始阶段抓取到的日志全是 PID 格式
                 scanActiveProcesses()
+                if (!isActive || !isRunning) return@launch
 
                 process = ProcessBuilder(cmd).start()
+                trackProcess(process)
+                if (!isActive || !isRunning) {
+                    ProcessManager.terminateProcessTree(process, gracefulWaitMs = 0L)
+                    return@launch
+                }
+
                 val reader = BufferedReader(InputStreamReader(process.inputStream))
                 
                 // 正则捕获：[1时间戳] [2PID] [3TID] [4级别] [5Tag]: [6消息内容]
@@ -114,7 +134,7 @@ class LogcatController(
                     """^(\d{2}-\d{2}\s+\d{2}:\d{2}:\d{2}\.\d{3})\s+(\d+)\s+(\d+)\s+([VDIWEFA])\s+(.*?):(.*)$"""
                 )
 
-                while (isActive) {
+                while (isActive && isRunning) {
                     val line = reader.readLine() ?: break
                     val lineStripped = line.trim()
                     
@@ -152,16 +172,23 @@ class LogcatController(
                         }
                     }
                 }
+            } catch (e: CancellationException) {
+                throw e
             } catch (e: Exception) {
-                logChannel.send(LogEntry("日志抓取进程中断: ${e.message}\n", "E"))
+                if (isRunning) {
+                    logChannel.send(LogEntry("日志抓取进程中断: ${e.message}\n", "E"))
+                }
             } finally {
-                process?.destroy()
+                process?.let { proc ->
+                    untrackProcess(proc)
+                    ProcessManager.terminateProcessTree(proc, gracefulWaitMs = 0L)
+                }
             }
         }
     }
 
     /**
-     * 暂停/停止当前日志抓取并清空内存缓存
+     * 暂停/停止当前日志抓取、立即终止关联 adb 进程并清空内存缓存
      */
     fun stop() {
         isRunning = false
@@ -169,6 +196,19 @@ class LogcatController(
         logcatJob = null
         pidUpdateJob?.cancel()
         pidUpdateJob = null
+        flushJob?.cancel()
+        flushJob = null
+
+        val processesToStop = activeProcesses.toList()
+        processesToStop.forEach { untrackProcess(it) }
+        if (processesToStop.isNotEmpty()) {
+            ProcessManager.terminateProcessTrees(processesToStop, gracefulWaitMs = 0L)
+        }
+
+        // 清空尚未消费的缓冲日志
+        while (logChannel.tryReceive().isSuccess) {
+            // drain
+        }
         pidToPackageMap.clear()
         resolvingPids.clear()
     }
@@ -178,9 +218,12 @@ class LogcatController(
      */
     private suspend fun scanActiveProcesses() {
         val adbPath = PlatformUtils.getBinaryPath("adb")
+        var process: Process? = null
         try {
             val pb = ProcessBuilder(adbPath, "-s", serial, "shell", "ps -A -o PID,NAME || ps -o PID,NAME")
-            val process = pb.start()
+            process = pb.start()
+            trackProcess(process)
+
             val reader = process.inputStream.bufferedReader()
             var line: String?
             
@@ -200,8 +243,17 @@ class LogcatController(
                 }
             }
             process.waitFor()
+        } catch (e: CancellationException) {
+            throw e
         } catch (e: Exception) {
             // 忽略读取异常
+        } finally {
+            process?.let { proc ->
+                untrackProcess(proc)
+                if (proc.isAlive) {
+                    ProcessManager.terminateProcessTree(proc, gracefulWaitMs = 0L)
+                }
+            }
         }
     }
 
@@ -209,13 +261,17 @@ class LogcatController(
      * 对新检测到的未知 PID 进行异步反查，补充字典缓存
      */
     private fun resolveUnknownPidAsync(pid: String) {
+        if (!isRunning) return
         if (resolvingPids.add(pid)) {
             coroutineScope.launch(Dispatchers.IO) {
                 val adbPath = PlatformUtils.getBinaryPath("adb")
+                var process: Process? = null
                 try {
                     // 读取 /proc/PID/cmdline 获取精准包名，速度极快且开销极小
                     val pb = ProcessBuilder(adbPath, "-s", serial, "shell", "cat /proc/$pid/cmdline")
-                    val process = pb.start()
+                    process = pb.start()
+                    trackProcess(process)
+
                     val rawName = process.inputStream.bufferedReader().readText().trim()
                     process.waitFor()
                     
@@ -226,9 +282,17 @@ class LogcatController(
                     } else {
                         pidToPackageMap[pid] = "Unknown"
                     }
+                } catch (e: CancellationException) {
+                    throw e
                 } catch (e: Exception) {
                     // 屏蔽反查异常
                 } finally {
+                    process?.let { proc ->
+                        untrackProcess(proc)
+                        if (proc.isAlive) {
+                            ProcessManager.terminateProcessTree(proc, gracefulWaitMs = 0L)
+                        }
+                    }
                     resolvingPids.remove(pid)
                 }
             }

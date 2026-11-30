@@ -10,12 +10,86 @@ import com.sun.jna.ptr.PointerByReference
 import java.awt.Window
 
 /**
+ * 投屏窗口句柄缓存与查找策略（纯逻辑，便于单元测试）。
+ *
+ * 1. 优先校验上次命中的窗口 ID 是否仍在当前活跃客户窗口列表中，命中则零遍历直接返回；
+ * 2. 缓存失效时，倒序扫描活跃客户窗口列表（优先检查 Z 轴靠前的窗口）；
+ * 3. 若活跃列表未命中，按节流间隔决定是否允许回退到完整窗口树递归，防止窗口未出现时每 100ms 反复全树扫描。
+ */
+internal class X11WindowLookupCache(
+    private val recursiveFallbackIntervalMs: Long = 2_000L
+) {
+    private val cachedIds = HashMap<String, Long>()
+    private val lastFallbackAtMs = HashMap<String, Long>()
+
+    fun getCachedId(serial: String): Long? = cachedIds[serial]
+
+    fun remember(serial: String, windowId: Long) {
+        cachedIds[serial] = windowId
+    }
+
+    fun invalidate(serial: String) {
+        cachedIds.remove(serial)
+    }
+
+    fun clear() {
+        cachedIds.clear()
+        lastFallbackAtMs.clear()
+    }
+
+    /**
+     * 基于当前平铺客户窗口列表，按优先级查找匹配指定序列号的窗口 ID。
+     */
+    fun findInClientList(
+        serial: String,
+        clientList: List<Long>,
+        matchesWindow: (Long) -> Boolean
+    ): Long? {
+        val cachedId = cachedIds[serial]
+        if (cachedId != null) {
+            if (clientList.contains(cachedId) && matchesWindow(cachedId)) {
+                return cachedId
+            }
+            cachedIds.remove(serial)
+        }
+
+        // 从 Z 轴顶部往底部扫描，新弹出或前台投屏窗口通常更快命中
+        for (index in clientList.indices.reversed()) {
+            val windowId = clientList[index]
+            if (windowId == cachedId) continue
+            if (matchesWindow(windowId)) {
+                cachedIds[serial] = windowId
+                return windowId
+            }
+        }
+        return null
+    }
+
+    /**
+     * 判断当前时刻是否允许回退到整棵窗口树递归查找。
+     */
+    fun shouldAllowRecursiveFallback(serial: String, nowMs: Long): Boolean {
+        val last = lastFallbackAtMs[serial]
+        if (last != null && nowMs - last < recursiveFallbackIntervalMs) {
+            return false
+        }
+        lastFallbackAtMs[serial] = nowMs
+        return true
+    }
+}
+
+/**
  * Linux X11 平台窗口定位与 Z 轴层级同步适配器。
  *
  * 采用“瞬态父窗口关系（WM_TRANSIENT_FOR）+ EWMH 堆叠校准（_NET_RESTACK_WINDOW）”组合策略：
  * - 优先建立非模态瞬态父窗口关系，让主流窗口管理器原生维持控制条紧贴在投屏窗口上方；
  * - 同时校验根窗口的 _NET_CLIENT_LIST_STACKING 与 _NET_WM_STATE_ABOVE，必要时发消息精准校准；
  * - 点击控制条激活时，若投屏窗口被压在下面，发送重排消息将其联动抬起至控制条正下方。
+ *
+ * 性能与内存说明：
+ * - 所有对外入口通过对象互斥锁串行访问内部长连接会话（X11Session），复用 Display、Atom 缓存和
+ *   JNA 输出参数缓冲区，避免 100ms 轮询持续制造大量短命 com.sun.jna.Memory / CleanerRef 对象；
+ * - 查找窗口时优先通过 _NET_CLIENT_LIST_STACKING + 窗口句柄缓存完成定位，避免频繁递归整棵窗口树。
  */
 internal object X11WindowAdapter : PlatformWindowAdapter {
     /** ICCCM 定义的最小化（Iconic）状态值，WM_STATE 属性为 3 时表示窗口已最小化。 */
@@ -31,23 +105,114 @@ internal object X11WindowAdapter : PlatformWindowAdapter {
     /** 是否启用 WM_TRANSIENT_FOR 绑定；若实测特定桌面环境限制了坐标移动，可一键退回纯堆叠重排。 */
     private const val USE_TRANSIENT_FOR_HINT = true
 
+    private val lookupCache = X11WindowLookupCache()
+    private var session: X11Session? = null
+
+    init {
+        Runtime.getRuntime().addShutdownHook(Thread {
+            closeSession()
+        })
+    }
+
+    /**
+     * 持有复用的 X11 长连接、Atom 缓存与 JNA 临时输出缓冲区。
+     * 仅在 X11WindowAdapter 的同步锁内使用，不存在多线程并发竞争。
+     */
+    private class X11Session(
+        val display: X11.Display,
+        val root: X11.Window
+    ) {
+        val atomCache = HashMap<String, X11.Atom?>()
+
+        // 复用的 JNA 输出参数引用，避免每次轮询反复 malloc + 注册 JNA CleanerRef
+        val actualType = X11.AtomByReference()
+        val actualFormat = IntByReference()
+        val itemCount = NativeLongByReference()
+        val bytesAfter = NativeLongByReference()
+        val propertyPtr = PointerByReference()
+
+        val rootReturn = X11.WindowByReference()
+        val parentReturn = X11.WindowByReference()
+        val childrenPtr = PointerByReference()
+        val childCount = IntByReference()
+
+        val coordX = IntByReference()
+        val coordY = IntByReference()
+        val coordChild = X11.WindowByReference()
+        val namePtr = PointerByReference()
+
+        val windowAttributes = X11.XWindowAttributes()
+        val outerAttributes = X11.XWindowAttributes()
+        val transientBuffer = Memory(Native.LONG_SIZE.toLong())
+
+        fun internAtom(name: String): X11.Atom? {
+            if (atomCache.containsKey(name)) {
+                return atomCache[name]
+            }
+            val atom = X11.INSTANCE.XInternAtom(display, name, false)
+            val validAtom = atom?.takeIf { it.toLong() != 0L }
+            atomCache[name] = validAtom
+            return validAtom
+        }
+
+        fun close() {
+            runCatching { transientBuffer.close() }
+            runCatching { X11.INSTANCE.XCloseDisplay(display) }
+        }
+    }
+
+    @Synchronized
+    private fun ensureSession(): X11Session? {
+        session?.let { return it }
+        if (isWaylandSession()) return null
+        val display = X11.INSTANCE.XOpenDisplay(null) ?: return null
+        val root = X11.INSTANCE.XDefaultRootWindow(display)
+        return X11Session(display, root).also { session = it }
+    }
+
+    @Synchronized
+    private fun closeSession() {
+        session?.close()
+        session = null
+        lookupCache.clear()
+    }
+
+    @Synchronized
     override fun isAvailable(): Boolean = runCatching {
         if (isWaylandSession()) return@runCatching false
-        val display = X11.INSTANCE.XOpenDisplay(null) ?: return@runCatching false
-        X11.INSTANCE.XCloseDisplay(display)
-        true
+        ensureSession() != null
     }.getOrDefault(false)
 
     @Synchronized
     override fun findWindowState(serial: String): ScrcpyWindowState = runCatching {
-        val display = X11.INSTANCE.XOpenDisplay(null) ?: return@runCatching ScrcpyWindowState.NotFound
-        try {
-            val root = X11.INSTANCE.XDefaultRootWindow(display)
-            findRecursive(display, root, root, serial, 0) ?: ScrcpyWindowState.NotFound
-        } finally {
-            X11.INSTANCE.XCloseDisplay(display)
+        val currentSession = ensureSession() ?: return@runCatching ScrcpyWindowState.NotFound
+        val clientList = readClientStackingList(currentSession)
+
+        if (clientList.isNotEmpty()) {
+            val matchedId = lookupCache.findInClientList(serial, clientList) { windowId ->
+                val title = fetchTitle(currentSession, X11.Window(windowId))
+                title != null && ControlPadRules.matchesScrcpyWindowTitle(title, serial)
+            }
+            if (matchedId != null) {
+                val state = inspectMatchedWindow(currentSession, X11.Window(matchedId))
+                if (state != null) {
+                    return@runCatching state
+                }
+                lookupCache.invalidate(serial)
+            }
+
+            // 窗口管理器支持 _NET_CLIENT_LIST_STACKING 但列表中未找到时，节流后再回退递归扫描
+            if (!lookupCache.shouldAllowRecursiveFallback(serial, System.currentTimeMillis())) {
+                return@runCatching ScrcpyWindowState.NotFound
+            }
         }
-    }.getOrElse { ScrcpyWindowState.NotFound }
+
+        findRecursive(currentSession, currentSession.root, serial, 0) ?: ScrcpyWindowState.NotFound
+    }.getOrElse {
+        // 发生底层异常时主动重置连接，确保下一次轮询可自动恢复
+        closeSession()
+        ScrcpyWindowState.NotFound
+    }
 
     @Synchronized
     override fun syncPadZOrder(
@@ -58,9 +223,10 @@ internal object X11WindowAdapter : PlatformWindowAdapter {
         val padWindowId = readAwtWindowId(padWindow)
         if (padWindowId == 0L || mirrorHandle.clientId == 0L) return
 
-        val display = X11.INSTANCE.XOpenDisplay(null) ?: return
-        try {
-            val root = X11.INSTANCE.XDefaultRootWindow(display)
+        val currentSession = ensureSession() ?: return
+        runCatching {
+            val display = currentSession.display
+            val root = currentSession.root
             val padX11Window = X11.Window(padWindowId)
             val mirrorClientWindow = X11.Window(mirrorHandle.clientId)
 
@@ -68,17 +234,17 @@ internal object X11WindowAdapter : PlatformWindowAdapter {
 
             // 1. 核验并维护瞬态父窗口关系（某些窗口管理器如 Mutter 在父窗口最小化时会清除该属性，
             //    因此直接读取真实 X11 属性判断是否缺失，仅在不一致时补写）
-            if (USE_TRANSIENT_FOR_HINT && readTransientFor(display, padX11Window) != mirrorHandle.clientId) {
-                setTransientFor(display, padX11Window, mirrorHandle.clientId)
+            if (USE_TRANSIENT_FOR_HINT && readTransientFor(currentSession, padX11Window) != mirrorHandle.clientId) {
+                setTransientFor(currentSession, padX11Window, mirrorHandle.clientId)
                 needsFlush = true
             }
 
             // 2. 校验全局堆叠列表与置顶层状态，由纯规则决定是否需要重排
-            val stack = readClientStackingList(display, root)
-            val padAlwaysOnTop = hasNetWmState(display, padX11Window, "_NET_WM_STATE_ABOVE")
+            val stack = readClientStackingList(currentSession)
+            val padAlwaysOnTop = hasNetWmState(currentSession, padX11Window, "_NET_WM_STATE_ABOVE")
             val windowAboveMirror = ControlPadRules.findWindowAboveInStack(stack, mirrorHandle.clientId)
             val windowAboveAlwaysOnTop = windowAboveMirror != null &&
-                hasNetWmState(display, X11.Window(windowAboveMirror), "_NET_WM_STATE_ABOVE")
+                hasNetWmState(currentSession, X11.Window(windowAboveMirror), "_NET_WM_STATE_ABOVE")
 
             val action = ControlPadRules.planPadZOrder(
                 padWindowId = padWindowId,
@@ -92,24 +258,24 @@ internal object X11WindowAdapter : PlatformWindowAdapter {
                 PadZOrderAction.NoOp -> Unit
                 PadZOrderAction.PlaceAtTopMost -> {
                     if (!padAlwaysOnTop) {
-                        sendNetWmStateAbove(display, root, padX11Window, enable = true)
+                        sendNetWmStateAbove(currentSession, padX11Window, enable = true)
                     }
-                    sendRestackWindow(display, root, padX11Window, mirrorClientWindow, X11.Above)
+                    sendRestackWindow(currentSession, padX11Window, mirrorClientWindow, X11.Above)
                     needsFlush = true
                 }
                 is PadZOrderAction.PlaceAtNormalTop -> {
                     if (action.demoteFromTopMost) {
-                        sendNetWmStateAbove(display, root, padX11Window, enable = false)
+                        sendNetWmStateAbove(currentSession, padX11Window, enable = false)
                     }
-                    sendRestackWindow(display, root, padX11Window, mirrorClientWindow, X11.Above)
+                    sendRestackWindow(currentSession, padX11Window, mirrorClientWindow, X11.Above)
                     needsFlush = true
                 }
                 is PadZOrderAction.PlaceBelowSibling -> {
                     if (action.changeTopMostBand) {
-                        sendNetWmStateAbove(display, root, padX11Window, enable = action.targetAlwaysOnTop)
+                        sendNetWmStateAbove(currentSession, padX11Window, enable = action.targetAlwaysOnTop)
                     }
                     // X11 下直接声明放在投屏窗口 Above，比放到兄弟窗口 Below 更贴合 WM 的 transient 堆叠语义
-                    sendRestackWindow(display, root, padX11Window, mirrorClientWindow, X11.Above)
+                    sendRestackWindow(currentSession, padX11Window, mirrorClientWindow, X11.Above)
                     needsFlush = true
                 }
             }
@@ -117,8 +283,8 @@ internal object X11WindowAdapter : PlatformWindowAdapter {
             if (needsFlush) {
                 X11.INSTANCE.XFlush(display)
             }
-        } finally {
-            X11.INSTANCE.XCloseDisplay(display)
+        }.onFailure {
+            closeSession()
         }
     }
 
@@ -130,10 +296,9 @@ internal object X11WindowAdapter : PlatformWindowAdapter {
         val padWindowId = readAwtWindowId(padWindow)
         if (padWindowId == 0L || mirrorHandle.clientId == 0L) return
 
-        val display = X11.INSTANCE.XOpenDisplay(null) ?: return
-        try {
-            val root = X11.INSTANCE.XDefaultRootWindow(display)
-            val stack = readClientStackingList(display, root)
+        val currentSession = ensureSession() ?: return
+        runCatching {
+            val stack = readClientStackingList(currentSession)
             val windowBelowPad = ControlPadRules.findWindowBelowInStack(stack, padWindowId)
             if (!ControlPadRules.shouldRaiseMirrorBelowPad(mirrorHandle.clientId, windowBelowPad)) {
                 return
@@ -142,10 +307,10 @@ internal object X11WindowAdapter : PlatformWindowAdapter {
             // 将投屏窗口重排到控制条正下方，不抢占当前点击控制条产生的焦点事件
             val padX11Window = X11.Window(padWindowId)
             val mirrorClientWindow = X11.Window(mirrorHandle.clientId)
-            sendRestackWindow(display, root, mirrorClientWindow, padX11Window, X11.Below)
-            X11.INSTANCE.XFlush(display)
-        } finally {
-            X11.INSTANCE.XCloseDisplay(display)
+            sendRestackWindow(currentSession, mirrorClientWindow, padX11Window, X11.Below)
+            X11.INSTANCE.XFlush(currentSession.display)
+        }.onFailure {
+            closeSession()
         }
     }
 
@@ -154,15 +319,15 @@ internal object X11WindowAdapter : PlatformWindowAdapter {
         val padWindowId = readAwtWindowId(padWindow)
         if (padWindowId == 0L) return
 
-        val display = X11.INSTANCE.XOpenDisplay(null) ?: return
-        try {
+        val currentSession = ensureSession() ?: return
+        runCatching {
             val padX11Window = X11.Window(padWindowId)
-            if (readTransientFor(display, padX11Window) != null) {
-                X11.INSTANCE.XDeleteProperty(display, padX11Window, X11.XA_WM_TRANSIENT_FOR)
-                X11.INSTANCE.XFlush(display)
+            if (readTransientFor(currentSession, padX11Window) != null) {
+                X11.INSTANCE.XDeleteProperty(currentSession.display, padX11Window, X11.XA_WM_TRANSIENT_FOR)
+                X11.INSTANCE.XFlush(currentSession.display)
             }
-        } finally {
-            X11.INSTANCE.XCloseDisplay(display)
+        }.onFailure {
+            closeSession()
         }
     }
 
@@ -179,37 +344,34 @@ internal object X11WindowAdapter : PlatformWindowAdapter {
     /**
      * 读取控制条当前在 X11 上实际绑定的 WM_TRANSIENT_FOR 目标窗口 ID。
      */
-    private fun readTransientFor(display: X11.Display, padWindow: X11.Window): Long? {
-        val actualType = X11.AtomByReference()
-        val actualFormat = IntByReference()
-        val itemCount = NativeLongByReference()
-        val bytesAfter = NativeLongByReference()
-        val property = PointerByReference()
+    private fun readTransientFor(session: X11Session, padWindow: X11.Window): Long? {
+        session.propertyPtr.value = null
         val status = X11.INSTANCE.XGetWindowProperty(
-            display,
+            session.display,
             padWindow,
             X11.XA_WM_TRANSIENT_FOR,
             NativeLong(0),
             NativeLong(1),
             false,
             X11.XA_WINDOW,
-            actualType,
-            actualFormat,
-            itemCount,
-            bytesAfter,
-            property
+            session.actualType,
+            session.actualFormat,
+            session.itemCount,
+            session.bytesAfter,
+            session.propertyPtr
         )
         if (status != X11.Success) return null
 
-        val pointer = property.value ?: return null
+        val pointer = session.propertyPtr.value ?: return null
         return try {
-            if (actualFormat.value != 32 || itemCount.value.toLong() < 1) {
+            if (session.actualFormat.value != 32 || session.itemCount.value.toLong() < 1) {
                 null
             } else {
                 pointer.getNativeLong(0).toLong().takeIf { it != 0L }
             }
         } finally {
             X11.INSTANCE.XFree(pointer)
+            session.propertyPtr.value = null
         }
     }
 
@@ -217,17 +379,16 @@ internal object X11WindowAdapter : PlatformWindowAdapter {
      * 写入 ICCCM 的 WM_TRANSIENT_FOR 属性，声明控制条依附于投屏窗口。
      * X11 32-bit 属性在 64 位平台上按 NativeLong（8 字节）传递缓冲区。
      */
-    private fun setTransientFor(display: X11.Display, padWindow: X11.Window, mirrorClientId: Long) {
-        val buffer = Memory(Native.LONG_SIZE.toLong())
-        buffer.setNativeLong(0, NativeLong(mirrorClientId))
+    private fun setTransientFor(session: X11Session, padWindow: X11.Window, mirrorClientId: Long) {
+        session.transientBuffer.setNativeLong(0, NativeLong(mirrorClientId))
         X11.INSTANCE.XChangeProperty(
-            display,
+            session.display,
             padWindow,
             X11.XA_WM_TRANSIENT_FOR,
             X11.XA_WINDOW,
             32,
             X11.PropModeReplace,
-            buffer,
+            session.transientBuffer,
             1
         )
     }
@@ -236,17 +397,14 @@ internal object X11WindowAdapter : PlatformWindowAdapter {
      * 向根窗口发送 EWMH _NET_RESTACK_WINDOW 消息，调整 targetWindow 相对于 siblingWindow 的堆叠位置。
      */
     private fun sendRestackWindow(
-        display: X11.Display,
-        root: X11.Window,
+        session: X11Session,
         targetWindow: X11.Window,
         siblingWindow: X11.Window,
         stackMode: Int
     ) {
-        val atom = X11.INSTANCE.XInternAtom(display, "_NET_RESTACK_WINDOW", false) ?: return
-        if (atom.toLong() == 0L) return
+        val atom = session.internAtom("_NET_RESTACK_WINDOW") ?: return
         sendRootClientMessage(
-            display = display,
-            root = root,
+            session = session,
             targetWindow = targetWindow,
             messageType = atom,
             d0 = EWMH_SOURCE_PAGER,
@@ -261,17 +419,14 @@ internal object X11WindowAdapter : PlatformWindowAdapter {
      * 向根窗口发送 EWMH _NET_WM_STATE 消息，开启或关闭窗口的 _NET_WM_STATE_ABOVE 置顶状态。
      */
     private fun sendNetWmStateAbove(
-        display: X11.Display,
-        root: X11.Window,
+        session: X11Session,
         targetWindow: X11.Window,
         enable: Boolean
     ) {
-        val stateAtom = X11.INSTANCE.XInternAtom(display, "_NET_WM_STATE", false) ?: return
-        val aboveAtom = X11.INSTANCE.XInternAtom(display, "_NET_WM_STATE_ABOVE", false) ?: return
-        if (stateAtom.toLong() == 0L || aboveAtom.toLong() == 0L) return
+        val stateAtom = session.internAtom("_NET_WM_STATE") ?: return
+        val aboveAtom = session.internAtom("_NET_WM_STATE_ABOVE") ?: return
         sendRootClientMessage(
-            display = display,
-            root = root,
+            session = session,
             targetWindow = targetWindow,
             messageType = stateAtom,
             d0 = if (enable) NET_WM_STATE_ADD else NET_WM_STATE_REMOVE,
@@ -283,8 +438,7 @@ internal object X11WindowAdapter : PlatformWindowAdapter {
     }
 
     private fun sendRootClientMessage(
-        display: X11.Display,
-        root: X11.Window,
+        session: X11Session,
         targetWindow: X11.Window,
         messageType: X11.Atom,
         d0: Long,
@@ -308,43 +462,38 @@ internal object X11WindowAdapter : PlatformWindowAdapter {
         xEvent.xclient.data.l[4] = NativeLong(d4)
 
         val mask = NativeLong((X11.SubstructureRedirectMask or X11.SubstructureNotifyMask).toLong())
-        X11.INSTANCE.XSendEvent(display, root, 0, mask, xEvent)
+        X11.INSTANCE.XSendEvent(session.display, session.root, 0, mask, xEvent)
     }
 
     /**
      * 读取根窗口上的 _NET_CLIENT_LIST_STACKING，返回按 Z 轴从底到顶排序的客户端窗口 ID 列表。
      */
-    private fun readClientStackingList(display: X11.Display, root: X11.Window): List<Long> {
-        val atom = X11.INSTANCE.XInternAtom(display, "_NET_CLIENT_LIST_STACKING", false) ?: return emptyList()
-        if (atom.toLong() == 0L) return emptyList()
+    private fun readClientStackingList(session: X11Session): List<Long> {
+        val atom = session.internAtom("_NET_CLIENT_LIST_STACKING") ?: return emptyList()
 
-        val actualType = X11.AtomByReference()
-        val actualFormat = IntByReference()
-        val itemCount = NativeLongByReference()
-        val bytesAfter = NativeLongByReference()
-        val property = PointerByReference()
+        session.propertyPtr.value = null
         val status = X11.INSTANCE.XGetWindowProperty(
-            display,
-            root,
+            session.display,
+            session.root,
             atom,
             NativeLong(0),
             NativeLong(512),
             false,
             X11.XA_WINDOW,
-            actualType,
-            actualFormat,
-            itemCount,
-            bytesAfter,
-            property
+            session.actualType,
+            session.actualFormat,
+            session.itemCount,
+            session.bytesAfter,
+            session.propertyPtr
         )
         if (status != X11.Success) return emptyList()
 
-        val pointer = property.value ?: return emptyList()
+        val pointer = session.propertyPtr.value ?: return emptyList()
         return try {
-            if (actualFormat.value != 32 || itemCount.value.toLong() < 1) {
+            if (session.actualFormat.value != 32 || session.itemCount.value.toLong() < 1) {
                 emptyList()
             } else {
-                val count = itemCount.value.toInt().coerceAtMost(512)
+                val count = session.itemCount.value.toInt().coerceAtMost(512)
                 val stride = Native.LONG_SIZE.toLong()
                 List(count) { index ->
                     pointer.getNativeLong(index * stride).toLong()
@@ -352,103 +501,112 @@ internal object X11WindowAdapter : PlatformWindowAdapter {
             }
         } finally {
             X11.INSTANCE.XFree(pointer)
+            session.propertyPtr.value = null
         }
     }
 
     /**
-     * 递归查找窗口树。scrcpy 窗口通常被窗口管理器包在一层 frame 里，
-     * 只遍历 root 的直接子窗口会漏掉它。
-     *
-     * 找到标题匹配的客户窗口后，先判断它是否被最小化或隐藏，再计算外框几何与置顶状态。
+     * 读取已匹配投屏窗口的可见性、外框几何与置顶状态。
+     */
+    private fun inspectMatchedWindow(session: X11Session, window: X11.Window): ScrcpyWindowState? {
+        val attributes = session.windowAttributes
+        if (X11.INSTANCE.XGetWindowAttributes(session.display, window, attributes) == 0 ||
+            attributes.width <= 0 || attributes.height <= 0
+        ) {
+            return null
+        }
+
+        if (isWindowHidden(session, window, attributes)) {
+            return ScrcpyWindowState.Hidden
+        }
+
+        val mirrorAlwaysOnTop = hasNetWmState(session, window, "_NET_WM_STATE_ABOVE")
+        if (!X11.INSTANCE.XTranslateCoordinates(
+                session.display, window, session.root, 0, 0,
+                session.coordX, session.coordY, session.coordChild
+            )
+        ) {
+            return null
+        }
+
+        val contentX = session.coordX.value
+        val contentY = session.coordY.value
+        val contentWidth = attributes.width
+        val contentHeight = attributes.height
+
+        val outerFrame = findOuterFrame(session, window)
+        val handle = ScrcpyWindowHandle(
+            clientId = window.toLong(),
+            frameId = outerFrame?.toLong()
+        )
+
+        // 优先取窗口管理器包在客户区外层的 frame 几何，
+        // 这样顶部和右侧对齐的是用户看到的整扇窗口，而不只是内容区。
+        if (outerFrame != null) {
+            val outerAttributes = session.outerAttributes
+            if (X11.INSTANCE.XGetWindowAttributes(session.display, outerFrame, outerAttributes) != 0 &&
+                outerAttributes.map_state == X11.IsViewable &&
+                outerAttributes.width > 0 && outerAttributes.height > 0 &&
+                X11.INSTANCE.XTranslateCoordinates(
+                    session.display, outerFrame, session.root, 0, 0,
+                    session.coordX, session.coordY, session.coordChild
+                )
+            ) {
+                val mirrorBounds = ScrcpyWindowBounds(
+                    x = session.coordX.value,
+                    y = session.coordY.value,
+                    width = outerAttributes.width,
+                    height = outerAttributes.height
+                )
+                return ScrcpyWindowState.Visible(
+                    bounds = mirrorBounds,
+                    handle = handle,
+                    isAlwaysOnTop = mirrorAlwaysOnTop
+                )
+            }
+        }
+
+        // 某些窗口管理器没有提供 frame 时退回内容区，并尝试补偿边框
+        val extents = readFrameExtents(session, window)
+        val left = extents?.left ?: 0
+        val right = extents?.right ?: 0
+        val top = extents?.top ?: 0
+        val bottom = extents?.bottom ?: 0
+        val mirrorBounds = ScrcpyWindowBounds(
+            x = contentX - left,
+            y = contentY - top,
+            width = contentWidth + left + right,
+            height = contentHeight + top + bottom
+        )
+        return ScrcpyWindowState.Visible(
+            bounds = mirrorBounds,
+            handle = handle,
+            isAlwaysOnTop = mirrorAlwaysOnTop
+        )
+    }
+
+    /**
+     * 兜底递归查找窗口树。仅在窗口管理器未提供 _NET_CLIENT_LIST_STACKING，或平铺列表中未找到且满足节流间隔时调用。
      */
     private fun findRecursive(
-        display: X11.Display,
+        session: X11Session,
         window: X11.Window,
-        root: X11.Window,
         serial: String,
         depth: Int
     ): ScrcpyWindowState? {
         if (depth > 16) return null
 
-        val title = fetchTitle(display, window)
+        val title = fetchTitle(session, window)
         if (title != null && ControlPadRules.matchesScrcpyWindowTitle(title, serial)) {
-            val attributes = X11.XWindowAttributes()
-            if (X11.INSTANCE.XGetWindowAttributes(display, window, attributes) != 0 &&
-                attributes.width > 0 && attributes.height > 0
-            ) {
-                if (isWindowHidden(display, window, attributes)) {
-                    return ScrcpyWindowState.Hidden
-                }
-
-                val mirrorAlwaysOnTop = hasNetWmState(display, window, "_NET_WM_STATE_ABOVE")
-                val absoluteX = IntByReference()
-                val absoluteY = IntByReference()
-                val childReturn = X11.WindowByReference()
-                if (X11.INSTANCE.XTranslateCoordinates(
-                        display, window, root, 0, 0,
-                        absoluteX, absoluteY, childReturn
-                    )
-                ) {
-                    val outerFrame = findOuterFrame(display, window, root)
-                    val handle = ScrcpyWindowHandle(
-                        clientId = window.toLong(),
-                        frameId = outerFrame?.toLong()
-                    )
-
-                    // 优先取窗口管理器包在客户区外层的 frame 几何，
-                    // 这样顶部和右侧对齐的是用户看到的整扇窗口，而不只是内容区。
-                    if (outerFrame != null) {
-                        val outerAttributes = X11.XWindowAttributes()
-                        if (X11.INSTANCE.XGetWindowAttributes(display, outerFrame, outerAttributes) != 0 &&
-                            outerAttributes.map_state == X11.IsViewable &&
-                            outerAttributes.width > 0 && outerAttributes.height > 0
-                        ) {
-                            val outerX = IntByReference()
-                            val outerY = IntByReference()
-                            val outerChild = X11.WindowByReference()
-                            if (X11.INSTANCE.XTranslateCoordinates(
-                                    display, outerFrame, root, 0, 0,
-                                    outerX, outerY, outerChild
-                                )
-                            ) {
-                                val mirrorBounds = ScrcpyWindowBounds(
-                                    x = outerX.value,
-                                    y = outerY.value,
-                                    width = outerAttributes.width,
-                                    height = outerAttributes.height
-                                )
-                                return ScrcpyWindowState.Visible(
-                                    bounds = mirrorBounds,
-                                    handle = handle,
-                                    isAlwaysOnTop = mirrorAlwaysOnTop
-                                )
-                            }
-                        }
-                    }
-
-                    // 某些窗口管理器没有提供 frame 时退回内容区，并尝试补偿边框
-                    val extents = readFrameExtents(display, window)
-                    val left = extents?.left ?: 0
-                    val right = extents?.right ?: 0
-                    val top = extents?.top ?: 0
-                    val bottom = extents?.bottom ?: 0
-                    val mirrorBounds = ScrcpyWindowBounds(
-                        x = absoluteX.value - left,
-                        y = absoluteY.value - top,
-                        width = attributes.width + left + right,
-                        height = attributes.height + top + bottom
-                    )
-                    return ScrcpyWindowState.Visible(
-                        bounds = mirrorBounds,
-                        handle = handle,
-                        isAlwaysOnTop = mirrorAlwaysOnTop
-                    )
-                }
+            val state = inspectMatchedWindow(session, window)
+            if (state != null) {
+                lookupCache.remember(serial, window.toLong())
+                return state
             }
         }
 
-        for (child in queryChildren(display, window)) {
-            val found = findRecursive(display, child, root, serial, depth + 1)
+        for (child in queryChildren(session, window)) {
+            val found = findRecursive(session, child, serial, depth + 1)
             if (found != null) return found
         }
         return null
@@ -464,91 +622,81 @@ internal object X11WindowAdapter : PlatformWindowAdapter {
      * 3. map_state 不是 IsViewable 时说明窗口被 unmap，同样视为隐藏。
      */
     private fun isWindowHidden(
-        display: X11.Display,
+        session: X11Session,
         window: X11.Window,
         attributes: X11.XWindowAttributes
     ): Boolean {
         if (attributes.map_state != X11.IsViewable) return true
-        return readWmState(display, window) == ICONIC_STATE ||
-            hasNetWmState(display, window, "_NET_WM_STATE_HIDDEN")
+        return readWmState(session, window) == ICONIC_STATE ||
+            hasNetWmState(session, window, "_NET_WM_STATE_HIDDEN")
     }
 
     /**
      * 读取 ICCCM 的 WM_STATE 属性。
      */
-    private fun readWmState(display: X11.Display, window: X11.Window): Long? {
-        val atom = X11.INSTANCE.XInternAtom(display, "WM_STATE", false) ?: return null
-        if (atom.toLong() == 0L) return null
+    private fun readWmState(session: X11Session, window: X11.Window): Long? {
+        val atom = session.internAtom("WM_STATE") ?: return null
 
-        val actualType = X11.AtomByReference()
-        val actualFormat = IntByReference()
-        val itemCount = NativeLongByReference()
-        val bytesAfter = NativeLongByReference()
-        val property = PointerByReference()
+        session.propertyPtr.value = null
         val status = X11.INSTANCE.XGetWindowProperty(
-            display,
+            session.display,
             window,
             atom,
             NativeLong(0),
             NativeLong(2),
             false,
             atom,
-            actualType,
-            actualFormat,
-            itemCount,
-            bytesAfter,
-            property
+            session.actualType,
+            session.actualFormat,
+            session.itemCount,
+            session.bytesAfter,
+            session.propertyPtr
         )
         if (status != X11.Success) return null
 
-        val pointer = property.value ?: return null
+        val pointer = session.propertyPtr.value ?: return null
         return try {
-            if (actualFormat.value != 32 || itemCount.value.toLong() < 1) {
+            if (session.actualFormat.value != 32 || session.itemCount.value.toLong() < 1) {
                 null
             } else {
                 pointer.getLong(0)
             }
         } finally {
             X11.INSTANCE.XFree(pointer)
+            session.propertyPtr.value = null
         }
     }
 
     /**
      * 判断 _NET_WM_STATE 列表中是否包含指定状态（例如 _NET_WM_STATE_HIDDEN 或 _NET_WM_STATE_ABOVE）。
      */
-    private fun hasNetWmState(display: X11.Display, window: X11.Window, stateName: String): Boolean {
-        val propertyAtom = X11.INSTANCE.XInternAtom(display, "_NET_WM_STATE", false) ?: return false
-        if (propertyAtom.toLong() == 0L) return false
-        val stateAtom = X11.INSTANCE.XInternAtom(display, stateName, false) ?: return false
-        if (stateAtom.toLong() == 0L) return false
+    private fun hasNetWmState(session: X11Session, window: X11.Window, stateName: String): Boolean {
+        val propertyAtom = session.internAtom("_NET_WM_STATE") ?: return false
+        val stateAtom = session.internAtom(stateName) ?: return false
 
-        val actualType = X11.AtomByReference()
-        val actualFormat = IntByReference()
-        val itemCount = NativeLongByReference()
-        val bytesAfter = NativeLongByReference()
-        val property = PointerByReference()
+        session.propertyPtr.value = null
         val status = X11.INSTANCE.XGetWindowProperty(
-            display,
+            session.display,
             window,
             propertyAtom,
             NativeLong(0),
             NativeLong(16),
             false,
             X11.XA_ATOM,
-            actualType,
-            actualFormat,
-            itemCount,
-            bytesAfter,
-            property
+            session.actualType,
+            session.actualFormat,
+            session.itemCount,
+            session.bytesAfter,
+            session.propertyPtr
         )
         if (status != X11.Success) return false
 
-        val pointer = property.value ?: return false
+        val pointer = session.propertyPtr.value ?: return false
         return try {
-            if (actualFormat.value != 32 || itemCount.value.toLong() < 1) {
+            if (session.actualFormat.value != 32 || session.itemCount.value.toLong() < 1) {
                 false
             } else {
-                val count = itemCount.value.toInt().coerceAtMost(16)
+                val count = session.itemCount.value.toInt().coerceAtMost(16)
                 val stride = Native.LONG_SIZE.toLong()
                 (0 until count).any { index ->
                     pointer.getLong(index * stride) == stateAtom.toLong()
@@ -556,26 +704,33 @@ internal object X11WindowAdapter : PlatformWindowAdapter {
             }
         } finally {
             X11.INSTANCE.XFree(pointer)
+            session.propertyPtr.value = null
         }
     }
 
-    private fun queryChildren(display: X11.Display, window: X11.Window): List<X11.Window> {
-        val rootReturn = X11.WindowByReference()
-        val parentReturn = X11.WindowByReference()
-        val childrenReturn = PointerByReference()
-        val childCount = IntByReference()
-        if (X11.INSTANCE.XQueryTree(display, window, rootReturn, parentReturn, childrenReturn, childCount) == 0) {
+    private fun queryChildren(session: X11Session, window: X11.Window): List<X11.Window> {
+        session.childrenPtr.value = null
+        if (X11.INSTANCE.XQueryTree(
+                session.display,
+                window,
+                session.rootReturn,
+                session.parentReturn,
+                session.childrenPtr,
+                session.childCount
+            ) == 0
+        ) {
             return emptyList()
         }
-        val pointer = childrenReturn.value ?: return emptyList()
+        val pointer = session.childrenPtr.value ?: return emptyList()
         return try {
-            val count = childCount.value.coerceAtLeast(0)
+            val count = session.childCount.value.coerceAtLeast(0)
             List(count) { index ->
                 val offset = index.toLong() * Native.LONG_SIZE
                 X11.Window(pointer.getNativeLong(offset).toLong())
             }
         } finally {
             X11.INSTANCE.XFree(pointer)
+            session.childrenPtr.value = null
         }
     }
 
@@ -583,26 +738,30 @@ internal object X11WindowAdapter : PlatformWindowAdapter {
      * 向上找到窗口管理器的装饰 frame；如果窗口直接挂在 root 下则返回自身。
      */
     private fun findOuterFrame(
-        display: X11.Display,
-        window: X11.Window,
-        root: X11.Window
+        session: X11Session,
+        window: X11.Window
     ): X11.Window? {
         var current = window
         repeat(8) {
-            val rootReturn = X11.WindowByReference()
-            val parentReturn = X11.WindowByReference()
-            val childrenReturn = PointerByReference()
-            val childCount = IntByReference()
+            session.childrenPtr.value = null
             if (X11.INSTANCE.XQueryTree(
-                    display, current, rootReturn, parentReturn, childrenReturn, childCount
+                    session.display,
+                    current,
+                    session.rootReturn,
+                    session.parentReturn,
+                    session.childrenPtr,
+                    session.childCount
                 ) == 0
             ) {
                 return null
             }
-            childrenReturn.value?.let { X11.INSTANCE.XFree(it) }
+            session.childrenPtr.value?.let {
+                X11.INSTANCE.XFree(it)
+                session.childrenPtr.value = null
+            }
 
-            val parent = parentReturn.value ?: return current
-            if (parent.toLong() == root.toLong() || parent.toLong() == 0L) {
+            val parent = session.parentReturn.value ?: return current
+            if (parent.toLong() == session.root.toLong() || parent.toLong() == 0L) {
                 return current
             }
             current = parent
@@ -613,34 +772,29 @@ internal object X11WindowAdapter : PlatformWindowAdapter {
     /**
      * 读取窗口管理器边框大小。没有 _NET_FRAME_EXTENTS 时退回内容区坐标。
      */
-    private fun readFrameExtents(display: X11.Display, window: X11.Window): FrameExtents? {
-        val atom = X11.INSTANCE.XInternAtom(display, "_NET_FRAME_EXTENTS", false) ?: return null
-        if (atom.toLong() == 0L) return null
+    private fun readFrameExtents(session: X11Session, window: X11.Window): FrameExtents? {
+        val atom = session.internAtom("_NET_FRAME_EXTENTS") ?: return null
 
-        val actualType = X11.AtomByReference()
-        val actualFormat = IntByReference()
-        val itemCount = NativeLongByReference()
-        val bytesAfter = NativeLongByReference()
-        val property = PointerByReference()
+        session.propertyPtr.value = null
         val status = X11.INSTANCE.XGetWindowProperty(
-            display,
+            session.display,
             window,
             atom,
             NativeLong(0),
             NativeLong(4),
             false,
             X11.XA_CARDINAL,
-            actualType,
-            actualFormat,
-            itemCount,
-            bytesAfter,
-            property
+            session.actualType,
+            session.actualFormat,
+            session.itemCount,
+            session.bytesAfter,
+            session.propertyPtr
         )
         if (status != X11.Success) return null
 
-        val pointer = property.value ?: return null
+        val pointer = session.propertyPtr.value ?: return null
         return try {
-            if (actualFormat.value != 32 || itemCount.value.toLong() < 4) {
+            if (session.actualFormat.value != 32 || session.itemCount.value.toLong() < 4) {
                 null
             } else {
                 val stride = Native.LONG_SIZE.toLong()
@@ -660,17 +814,19 @@ internal object X11WindowAdapter : PlatformWindowAdapter {
             }
         } finally {
             X11.INSTANCE.XFree(pointer)
+            session.propertyPtr.value = null
         }
     }
 
-    private fun fetchTitle(display: X11.Display, window: X11.Window): String? {
-        val nameReference = PointerByReference()
-        if (X11.INSTANCE.XFetchName(display, window, nameReference) == 0) return null
-        val pointer = nameReference.value ?: return null
+    private fun fetchTitle(session: X11Session, window: X11.Window): String? {
+        session.namePtr.value = null
+        if (X11.INSTANCE.XFetchName(session.display, window, session.namePtr) == 0) return null
+        val pointer = session.namePtr.value ?: return null
         return try {
             pointer.getString(0)
         } finally {
             X11.INSTANCE.XFree(pointer)
+            session.namePtr.value = null
         }
     }
 }

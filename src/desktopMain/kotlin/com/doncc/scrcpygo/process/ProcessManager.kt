@@ -22,17 +22,109 @@ data class CommandResult(
 
 /**
  * 子进程管理器
- * 负责执行 ADB 命令行指令、启动与杀死 scrcpy 投屏进程，以及利用 ShutdownHook 规避孤儿进程残留
+ * 负责执行 ADB 命令行指令、启动与杀死 scrcpy 投屏进程，以及统一清理所有纳管进程及其后代进程树
  */
 object ProcessManager {
+    private const val DEFAULT_GRACEFUL_WAIT_MS = 500L
+    private const val FORCE_EXIT_WAIT_MS = 200L
+
     // 线程安全容器：保存当前运行中的投屏进程 (Key: 设备序列号, Value: 对应 Process 实例)
     private val runningProcesses = ConcurrentHashMap<String, Process>()
 
+    // 其他长生命周期子进程（如 Logcat 抓取进程），纳入应用退出时的统一进程树清理
+    private val managedProcesses = ConcurrentHashMap.newKeySet<Process>()
+
     init {
-        // 注册 JVM 退出钩子。在软件窗口关闭、崩溃或被结束时，自动清理全部衍生出来的投屏进程
+        // 注册 JVM 退出钩子。在软件窗口关闭、崩溃或被结束时，自动清理全部衍生出来的投屏与辅助进程树
         Runtime.getRuntime().addShutdownHook(Thread {
             clearAllProcesses()
         })
+    }
+
+    /**
+     * 登记需要随应用退出统一清理的辅助子进程（如 adb logcat）
+     */
+    fun registerManagedProcess(process: Process) {
+        managedProcesses.add(process)
+    }
+
+    /**
+     * 取消辅助子进程登记
+     */
+    fun unregisterManagedProcess(process: Process) {
+        managedProcesses.remove(process)
+    }
+
+    /**
+     * 终止单个进程及其完整后代进程树。
+     *
+     * 先快照收集所有后代句柄，再温和请求主进程退出以便其自行收尾（例如 scrcpy 断开手机端服务），
+     * 超时后或仍有残余后代存活时，一并强制终止，防止衍生 adb 进程成为孤儿。
+     */
+    fun terminateProcessTree(
+        process: Process,
+        gracefulWaitMs: Long = DEFAULT_GRACEFUL_WAIT_MS
+    ) {
+        terminateProcessTrees(listOf(process), gracefulWaitMs)
+    }
+
+    /**
+     * 批量终止多个进程及其后代进程树。
+     * 多个进程并发等待温和退出，总等待耗时控制在 gracefulWaitMs 内，避免关闭主窗口卡顿。
+     */
+    fun terminateProcessTrees(
+        processes: Collection<Process>,
+        gracefulWaitMs: Long = DEFAULT_GRACEFUL_WAIT_MS
+    ) {
+        if (processes.isEmpty()) return
+
+        val snapshots = processes.map { process ->
+            val descendants = runCatching {
+                process.toHandle().descendants().toList()
+            }.getOrDefault(emptyList())
+            process to descendants
+        }
+
+        // 1. 先温和请求所有仍存活的主进程退出
+        if (gracefulWaitMs > 0) {
+            snapshots.forEach { (process, _) ->
+                if (process.isAlive) {
+                    runCatching { process.destroy() }
+                }
+            }
+
+            val deadlineNs = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(gracefulWaitMs)
+            snapshots.forEach { (process, _) ->
+                if (process.isAlive) {
+                    val remainingNs = deadlineNs - System.nanoTime()
+                    if (remainingNs > 0) {
+                        runCatching { process.waitFor(remainingNs, TimeUnit.NANOSECONDS) }
+                    }
+                }
+            }
+        }
+
+        // 2. 强杀仍存活的后代进程（从叶子节点逆序清理）与主进程
+        snapshots.forEach { (process, initialDescendants) ->
+            val currentDescendants = runCatching {
+                process.toHandle().descendants().toList()
+            }.getOrDefault(emptyList())
+
+            val allDescendants = LinkedHashMap<Long, ProcessHandle>()
+            initialDescendants.forEach { allDescendants[it.pid()] = it }
+            currentDescendants.forEach { allDescendants[it.pid()] = it }
+
+            allDescendants.values.toList().asReversed().forEach { child ->
+                if (child.isAlive) {
+                    runCatching { child.destroyForcibly() }
+                }
+            }
+
+            if (process.isAlive) {
+                runCatching { process.destroyForcibly() }
+                runCatching { process.waitFor(FORCE_EXIT_WAIT_MS, TimeUnit.MILLISECONDS) }
+            }
+        }
     }
 
     /**
@@ -74,8 +166,7 @@ object ProcessManager {
 
             if (!finished) {
                 timedOut = true
-                process.destroyForcibly()
-                process.waitFor(1, TimeUnit.SECONDS)
+                terminateProcessTree(process, gracefulWaitMs = 0L)
             }
 
             val stdout = stdoutFuture.get(2, TimeUnit.SECONDS).trim()
@@ -189,19 +280,12 @@ object ProcessManager {
     }
 
     /**
-     * 销毁指定设备的投屏进程
+     * 销毁指定设备的投屏进程及其衍生子进程树
      */
     fun terminateProcessForDevice(serial: String) {
         val process = runningProcesses.remove(serial)
-        if (process != null && process.isAlive) {
-            try {
-                process.destroy() // 触发 SIGTERM
-                if (process.isAlive) {
-                    process.destroyForcibly() // 强制杀掉进程
-                }
-            } catch (e: Exception) {
-                // 屏蔽关闭异常
-            }
+        if (process != null) {
+            terminateProcessTree(process)
         }
     }
 
@@ -214,13 +298,25 @@ object ProcessManager {
     }
 
     /**
-     * 销毁并清理所有当前存活的进程
+     * 销毁并清理所有当前存活的投屏进程与纳管辅助进程树
      */
     fun clearAllProcesses() {
+        val processesToStop = mutableListOf<Process>()
+
         val iterator = runningProcesses.keys().iterator()
         while (iterator.hasNext()) {
             val serial = iterator.next()
-            terminateProcessForDevice(serial)
+            runningProcesses.remove(serial)?.let { processesToStop.add(it) }
         }
+
+        val managedIterator = managedProcesses.iterator()
+        while (managedIterator.hasNext()) {
+            val process = managedIterator.next()
+            if (managedProcesses.remove(process)) {
+                processesToStop.add(process)
+            }
+        }
+
+        terminateProcessTrees(processesToStop)
     }
 }

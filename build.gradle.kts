@@ -123,6 +123,15 @@ tasks.matching {
 compose.desktop {
     application {
         mainClass = "com.doncc.scrcpygo.MainKt"
+
+        // 限制桌面端 JVM 堆内存上限，避免高配机器上默认按 1/4 物理内存膨胀，并在空闲时及时归还内存
+        jvmArgs += listOf(
+            "-Xms64m",
+            "-Xmx512m",
+            "-XX:+UseG1GC",
+            "-XX:MinHeapFreeRatio=20",
+            "-XX:MaxHeapFreeRatio=40"
+        )
         
         nativeDistributions {
             // 更新检测使用 JDK 内置 HttpClient，jlink 打包默认不含该模块，必须显式声明

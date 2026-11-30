@@ -330,7 +330,15 @@ fun main() = application {
 
     // 主窗口
     Window(
-        onCloseRequest = ::exitApplication,
+        onCloseRequest = {
+            // 退出前先显式停止所有 Logcat 会话并清理投屏及辅助进程树，避免子进程残留
+            activeLogcatSessions.values.toList().forEach { it.controller.stop() }
+            activeLogcatSessions.clear()
+            activeControlPads.clear()
+            runningDevices.clear()
+            ProcessManager.clearAllProcesses()
+            exitApplication()
+        },
         title = "Scrcpy-Go 快捷连接器 v${VersionUtils.version}",
         state = rememberWindowState(width = 680.dp, height = 700.dp),
         resizable = false,
